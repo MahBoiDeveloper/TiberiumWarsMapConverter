@@ -127,6 +127,7 @@ static void TestCyrillic(byte[] file)
 
 TestCompression();
 TestUnknownAndInvalid();
+BinTests.SelfTest();
 
 if (args is ["--self-test"])
 {
@@ -163,3 +164,4 @@ foreach (var path in Directory.EnumerateFiles(root, "*.map", SearchOption.AllDir
 }
 Check(maps > 0, "No maps found");
 Console.WriteLine($"Byte match: {matched}/{maps} maps, {bytes} bytes.");
+BinTests.TestDirectory(root);
