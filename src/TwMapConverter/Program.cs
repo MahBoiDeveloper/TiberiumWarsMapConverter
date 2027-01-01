@@ -7,21 +7,22 @@ internal static class Program
 {
     private const string Usage = """
         TwMapConverter — конвертер карт Command & Conquer 3: Tiberium Wars
-          TwMapConverter <папка> [папка-выход] [--to-json | --from-json] [--map] [--bin] [--force]
-          TwMapConverter <папка> --validate [--map] [--bin]
+          TwMapConverter.exe export <папка-карты> [файл.json]
+          TwMapConverter.exe import <папка-карты> <файл.json>
 
-        Вход и выход — каталоги. Без папки-выхода файлы создаются во входном каталоге.
-        --to-json    Выгрузить .map и .bin в *.map.json и *.bin.json (по умолчанию).
-        --from-json  Собрать файлы из *.map.json и *.bin.json. Если в папке есть только
-                     эти JSON без .map и .bin, направление определяется автоматически.
-        --map        Только карты. --bin  Только ресурсы. Без фильтров выбираются оба типа.
+        export  Сохранить карты и ресурсы из папки в один JSON.
+                По умолчанию создаётся <имя-папки>.json в текущем каталоге.
+                Существующий JSON не перезаписывается.
+        import  Восстановить файлы из указанного JSON в папку карты.
+                Одноимённые файлы карты и ресурсов будут заменены.
+
+        Относительные пути отсчитываются от текущего каталога.
         Для выгрузки .bin нужны одноимённые .manifest, .relo и .imp в той же папке.
-        -in и -out   Входная и выходная папки вместо позиционных аргументов.
-        --code-page  Кодировка узких строк при экспорте (1252, 1251 или 65001).
-        --force      Разрешить замену существующих выходных файлов.
         """;
 
-    private enum Mode { Export, Import, Validate }
+    private const string MissionFormat = "CNC3.TiberiumWars.Mission";
+    private sealed record MissionDocument(string Format, int Version,
+        Dictionary<string, MapDocument> Maps, Dictionary<string, BinDocument> Bins);
 
     public static int Main(string[] args)
     {
@@ -52,99 +53,64 @@ internal static class Program
 
     internal static void Run(string[] args)
     {
-        string? input = null, output = null;
-        int? codePage = null;
-        bool force = false, map = false, bin = false;
-        Mode? mode = null;
-        for (int i = 0; i < args.Length; i++)
-        {
-            string Next() => ++i < args.Length ? args[i] : throw new ArgumentException("Нет значения параметра.");
-            switch (args[i])
-            {
-                case "-in" when input == null: input = Next(); break;
-                case "-out" when output == null: output = Next(); break;
-                case "--code-page" when codePage == null: codePage = int.Parse(Next()); break;
-                case "--force": force = true; break;
-                case "--map": map = true; break;
-                case "--bin": bin = true; break;
-                case "--to-json" when mode == null: mode = Mode.Export; break;
-                case "--from-json" when mode == null: mode = Mode.Import; break;
-                case "--validate" when mode == null: mode = Mode.Validate; break;
-                case var path when !path.StartsWith('-') && input == null: input = path; break;
-                case var path when !path.StartsWith('-') && output == null: output = path; break;
-                default: throw new ArgumentException($"Лишний аргумент «{args[i]}». См. --help.");
-            }
-        }
+        if (args is not ["export" or "import", ..])
+            throw new ArgumentException("Первым аргументом укажите export или import. См. --help.");
+        if (args.Length < 2 || string.IsNullOrWhiteSpace(args[1]) || args[1].StartsWith('-'))
+            throw new ArgumentException("Укажите папку карты. См. --help.");
+        if (args.Length > 3)
+            throw new ArgumentException($"Лишний аргумент «{args[3]}». См. --help.");
+        if (args is ["import", _])
+            throw new ArgumentException("Для import укажите файл .json после папки карты.");
 
-        if (input == null || !Directory.Exists(input))
-            throw new ArgumentException("Укажите существующую входную папку. Отдельные файлы не принимаются.");
-        if (mode == Mode.Validate && (output != null || force))
-            throw new ArgumentException("Проверка не требует выходной папки или --force.");
-        output ??= input;
-        if (File.Exists(output) || (!Directory.Exists(output) &&
-            Path.GetExtension(output).ToLowerInvariant() is ".map" or ".bin" or ".json" or ".manifest" or ".imp" or ".relo"))
-            throw new ArgumentException("Укажите выходную папку вместо имени файла.");
+        string folder = args[1];
+        bool import = args[0] == "import";
+        if (File.Exists(folder) || (!import && !Directory.Exists(folder)))
+            throw new ArgumentException($"Папка карты «{folder}» не найдена или указан файл.");
+        string json = args.Length == 3 ? args[2] : DefaultJsonPath(folder);
+        if (json.StartsWith('-') || !HasExtension(json, ".json") || Directory.Exists(json))
+            throw new ArgumentException("Укажите путь к файлу с расширением .json.");
+        if (import && !File.Exists(json))
+            throw new FileNotFoundException($"Файл «{json}» не найден.");
 
-        var files = Directory.GetFiles(input).Order(StringComparer.OrdinalIgnoreCase).ToArray();
-        // Keep export as the default in a mixed folder, including after an in-place export.
-        mode ??= !files.Any(p => IsMap(p) || IsBin(p)) && files.Any(p => IsMap(p, true) || IsBin(p, true))
-            ? Mode.Import : Mode.Export;
-        if (mode == Mode.Import && codePage != null)
-            throw new ArgumentException("При сборке кодировка берётся из поля codePage.");
-
-        using var outputs = new OutputFiles(force);
-        foreach (string file in SelectFiles(files, mode == Mode.Import, map, bin))
-        {
-            switch (mode)
-            {
-                case Mode.Export:
-                    Export(file, Path.Combine(output, Path.GetFileName(file) + ".json"), codePage ?? 1252, outputs);
-                    break;
-                case Mode.Import:
-                    Import(file, Path.Combine(output, Path.GetFileNameWithoutExtension(file)), outputs);
-                    break;
-                case Mode.Validate:
-                    Validate(file, codePage ?? 1252);
-                    break;
-            }
-        }
+        using var outputs = new OutputFiles(overwrite: import);
+        if (import)
+            Import(folder, json, outputs);
+        else
+            outputs.Stage(json, stream => JsonSerializer.Serialize(stream, Export(folder), MapDocument.JsonOptions));
         outputs.Commit();
     }
 
-    private static bool IsMap(string file, bool json = false) =>
-        file.EndsWith(json ? ".map.json" : ".map", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsBin(string file, bool json = false) =>
-        file.EndsWith(json ? ".bin.json" : ".bin", StringComparison.OrdinalIgnoreCase);
-
-    private static IEnumerable<string> SelectFiles(string[] files, bool json, bool map, bool bin)
+    private static string DefaultJsonPath(string folder)
     {
-        var maps = files.Where(p => IsMap(p, json)).ToArray();
-        var bins = files.Where(p => IsBin(p, json)).ToArray();
-        string suffix = json ? ".json" : "";
-        if (map && maps.Length == 0)
-            throw new IOException($"Во входной папке нет файлов *.map{suffix}.");
-        if (bin && bins.Length == 0)
-            throw new IOException($"Во входной папке нет файлов *.bin{suffix}.");
-        if (maps.Length + bins.Length == 0)
-            throw new IOException($"Во входной папке нет файлов *.map{suffix} или *.bin{suffix}.");
+        string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)));
+        return Path.Combine(".", name.Length == 0 ? "map.json" : name + ".json");
+    }
 
-        if (map || !bin)
-            foreach (var file in maps)
-                yield return file;
-        if (bin || !map)
+    private static bool HasExtension(string file, string extension) =>
+        Path.GetExtension(file).Equals(extension, StringComparison.OrdinalIgnoreCase);
+
+    private static MissionDocument Export(string folder)
+    {
+        var files = Directory.GetFiles(folder).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        var maps = new Dictionary<string, MapDocument>(StringComparer.OrdinalIgnoreCase);
+        var bins = new Dictionary<string, BinDocument>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in files.Where(p => HasExtension(p, ".map")))
+            maps.Add(Path.GetFileName(path), MapCodec.Export(File.ReadAllBytes(path)));
+
+        // Some missions include a backup _map.bin without a matching manifest.
+        static bool HasManifest(string path) => File.Exists(Path.ChangeExtension(path, ".manifest"));
+        var bundles = files.Where(p => HasExtension(p, ".bin")).ToArray();
+        bool hasBundle = bundles.Any(HasManifest);
+        foreach (string path in bundles)
         {
-            // Some missions include a backup _map.bin without a matching manifest.
-            static bool HasManifest(string path) => File.Exists(Path.ChangeExtension(path, ".manifest"));
-            bool hasBundle = !json && bins.Any(HasManifest);
-            foreach (var file in bins)
-            {
-                if (hasBundle && !HasManifest(file))
-                    Console.Error.WriteLine($"Пропущен {file} без одноимённого .manifest.");
-                else
-                    yield return file;
-            }
+            if (hasBundle && !HasManifest(path))
+                Console.Error.WriteLine($"Пропущен {path} без одноимённого .manifest.");
+            else
+                bins.Add(Path.GetFileName(path), BinCodec.Export(ReadBundle(path)));
         }
+        if (maps.Count == 0 && bins.Count == 0)
+            throw new IOException($"В папке «{folder}» нет файлов *.map или *.bin.");
+        return new(MissionFormat, 1, maps, bins);
     }
 
     private static BinFiles ReadBundle(string input)
@@ -161,68 +127,60 @@ internal static class Program
         return new(File.ReadAllBytes(input), File.ReadAllBytes(manifest), File.ReadAllBytes(relo), File.ReadAllBytes(imp));
     }
 
-    private static void Validate(string input, int codePage)
+    private static void Import(string folder, string json, OutputFiles outputs)
     {
-        if (IsMap(input))
+        using var stream = File.OpenRead(json);
+        var mission = JsonSerializer.Deserialize<MissionDocument>(stream, MapDocument.JsonOptions)
+            ?? throw new InvalidDataException($"Пустой документ «{json}».");
+        if (mission.Format != MissionFormat || mission.Version != 1)
+            throw new InvalidDataException("Неизвестный формат или версия JSON миссии.");
+        if (mission.Maps.Count == 0 && mission.Bins.Count == 0)
+            throw new InvalidDataException("В JSON нет карт или ресурсов.");
+
+        // Keys come from editable JSON. Only plain file names may target the mission folder.
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string OutputPath(string name, string extension)
         {
-            var bytes = File.ReadAllBytes(input);
-            if (!MapCodec.Import(MapCodec.Export(bytes, codePage)).AsSpan().SequenceEqual(bytes))
-                throw new InvalidDataException($"После повторной сборки карта «{input}» отличается от оригинала.");
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.AsSpan().ContainsAny('/', '\\', ':')
+                || !HasExtension(name, extension) || !names.Add(name))
+                throw new InvalidDataException($"Недопустимое или повторяющееся имя файла «{name}».");
+            return Path.Combine(folder, name);
         }
-        else
-            BinCodec.Export(ReadBundle(input), codePage);
-        Console.WriteLine($"Проверено {input}");
-    }
 
-    private static void Export(string input, string output, int codePage, OutputFiles outputs)
-    {
-        outputs.Stage(output, stream =>
+        foreach (var (name, map) in mission.Maps)
         {
-            if (IsMap(input))
-            {
-                var document = MapCodec.Export(File.ReadAllBytes(input), codePage);
-                JsonSerializer.Serialize(stream, document, MapDocument.JsonOptions);
-            }
-            else
-                JsonSerializer.Serialize(stream, BinCodec.Export(ReadBundle(input), codePage), MapDocument.JsonOptions);
-        });
-    }
-
-    private static void Import(string input, string output, OutputFiles outputs)
-    {
-        using var stream = File.OpenRead(input);
-        if (IsBin(input, true))
+            if (map == null)
+                throw new InvalidDataException($"Пустая карта «{name}».");
+            outputs.Stage(OutputPath(name, ".map"), s => s.Write(MapCodec.Import(map)));
+        }
+        foreach (var (name, bin) in mission.Bins)
         {
-            var document = JsonSerializer.Deserialize<BinDocument>(stream, MapDocument.JsonOptions)
-                ?? throw new InvalidDataException($"Пустой документ «{input}».");
-            var files = BinCodec.Import(document);
+            if (bin == null)
+                throw new InvalidDataException($"Пустой набор ресурсов «{name}».");
+            string output = OutputPath(name, ".bin");
+            var files = BinCodec.Import(bin);
             outputs.Stage(output, s => s.Write(files.Bin));
             outputs.Stage(Path.ChangeExtension(output, ".manifest"), s => s.Write(files.Manifest));
             outputs.Stage(Path.ChangeExtension(output, ".relo"), s => s.Write(files.Relo));
             outputs.Stage(Path.ChangeExtension(output, ".imp"), s => s.Write(files.Imp));
         }
-        else
-        {
-            var document = JsonSerializer.Deserialize<MapDocument>(stream, MapDocument.JsonOptions)
-                ?? throw new InvalidDataException($"Пустой документ «{input}».");
-            outputs.Stage(output, s => s.Write(MapCodec.Import(document)));
-        }
     }
 
     // Finish all conversions before replacing any outputs, including the four related BIN files.
-    private sealed class OutputFiles(bool force) : IDisposable
+    private sealed class OutputFiles(bool overwrite) : IDisposable
     {
         private readonly List<(string Temp, string Path)> pending = [];
 
         public void Stage(string path, Action<Stream> write)
         {
-            if (File.Exists(path) && !force)
-                throw new IOException($"Файл «{path}» уже существует. Выберите другой путь или укажите --force.");
+            if (!overwrite && File.Exists(path))
+                throw new IOException($"Файл «{path}» уже существует. Выберите другое имя JSON.");
             if (Directory.Exists(path))
                 throw new IOException($"Путь «{path}» указывает на каталог.");
             string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
             Directory.CreateDirectory(directory);
-            string temp = Path.Combine(directory, Path.GetRandomFileName());
+            // An export inside the mission folder must never discover its own temporary file as a MAP or BIN.
+            string temp = Path.Combine(directory, Path.GetRandomFileName() + ".tmp");
             using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write);
             pending.Add((temp, path));
             write(stream);
@@ -232,7 +190,7 @@ internal static class Program
         {
             foreach (var (temp, path) in pending)
             {
-                File.Move(temp, path, overwrite: force);
+                File.Move(temp, path, overwrite);
                 Console.WriteLine($"Сохранено {path}");
             }
         }

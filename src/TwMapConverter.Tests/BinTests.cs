@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using TwMapConverter;
 
 internal static class BinTests
@@ -104,75 +105,111 @@ internal static class BinTests
     private static void TestCli(BinFiles files)
     {
         var dir = Directory.CreateTempSubdirectory("TwMapConverter-");
+        string previous = Environment.CurrentDirectory;
         try
         {
-            string root = dir.FullName;
-            string PathIn(string name) => Path.Combine(root, name);
+            Environment.CurrentDirectory = dir.FullName;
+            const string folder = "Тестовая карта", json = "Тестовая карта.json";
+            const string custom = "exports/edited mission.json", rebuilt = "rebuilt";
+            string PathIn(string name) => Path.Combine(folder, name);
             void Run(params string[] args) => TwMapConverter.Program.Run(args);
             void Write(string name, byte[] contents) => File.WriteAllBytes(PathIn(name), contents);
+            Directory.CreateDirectory(folder);
+
+            Reject<ArgumentException>(() => Run());
+            Reject<ArgumentException>(() => Run(folder));
+            Reject<ArgumentException>(() => Run("-in", folder, "-out", rebuilt));
+            Reject<ArgumentException>(() => Run(folder, "--from-json"));
+            Reject<ArgumentException>(() => Run("export"));
+            Reject<ArgumentException>(() => Run("import", folder));
+            Reject<ArgumentException>(() => Run("export", folder, "--map"));
+            Reject<ArgumentException>(() => Run("export", folder, "file.bin"));
+            Reject<ArgumentException>(() => Run("import", folder, "file.map"));
+            Reject<ArgumentException>(() => Run("export", folder, json, "extra"));
+            Reject<ArgumentException>(() => Run("import", folder, json, "extra"));
+            Reject<FileNotFoundException>(() => Run("import", folder, json));
+            Reject<IOException>(() => Run("export", folder));
+            Check(!File.Exists(json), "Empty export created a file");
+
             // A minimal CkMp containing one opaque chunk.
-            Write("map.map", [.. "CkMp"u8, 1,0,0,0, 1,65, 1,0,0,0, 1,0,0,0, 1,0, 0,0,0,0]);
+            byte[] map = [.. "CkMp"u8, 1,0,0,0, 1,65, 1,0,0,0, 1,0,0,0, 1,0, 0,0,0,0];
+            Write("mission.map", map);
+            Reject<ArgumentException>(() => Run("export", PathIn("mission.map")));
+            Run("export", folder + Path.DirectorySeparatorChar);
+            Check(File.Exists(json), "Default JSON name");
+            Reject<IOException>(() => Run("export", folder));
+            Reject<ArgumentException>(() => Run("import", PathIn("mission.map"), json));
+            Run("import", "map only", json);
+            Check(File.ReadAllBytes("map only/mission.map").SequenceEqual(map), "MAP-only import");
+
+            File.Delete(PathIn("mission.map"));
             Write("map.bin", files.Bin);
             Write("map.manifest", files.Manifest);
             Write("map.relo", files.Relo);
-            Write("map.imp", files.Imp);
-            Run(root);
-            Check(File.Exists(PathIn("map.map.json")) && File.Exists(PathIn("map.bin.json")), "Default export");
-            Reject<IOException>(() => Run(root));
-            Run("-in", root, "--map", "-out", PathIn("only map"));
-            Run("--bin", root, PathIn("only bin"));
-            Check(Path.GetFileName(Directory.GetFiles(PathIn("only map")).Single()) == "map.map.json", "MAP filter");
-            Check(Path.GetFileName(Directory.GetFiles(PathIn("only bin")).Single()) == "map.bin.json", "BIN filter");
-            Run(root, PathIn("both"), "--bin", "--map");
-            Check(Directory.GetFiles(PathIn("both")).Length == 2, "Combined filters");
-
-            // All paths in both directions must be directories, even with -in and -out.
-            Reject<ArgumentException>(() => Run());
-            foreach (string file in new[] { "map.map", "map.bin", "map.map.json", "map.bin.json" })
-            {
-                Reject<ArgumentException>(() => Run(PathIn(file)));
-                Reject<ArgumentException>(() => Run("--from-json", "-in", PathIn(file)));
-                Reject<ArgumentException>(() => Run(root, "-out", PathIn(file), "--force"));
-            }
-            Reject<ArgumentException>(() => Run(root, PathIn("new.map.json")));
-            Reject<ArgumentException>(() => Run(root, PathIn("new.bin"), "--from-json"));
-            Reject<ArgumentException>(() => Run(root, "--from-json", "--to-json"));
-            Reject<ArgumentException>(() => Run(root, "--from-json", "--code-page", "1251"));
-            Reject<IOException>(() => Run(PathIn("only map"), "--from-json", "--bin"));
-            Reject<IOException>(() => Run(PathIn("only bin"), "--to-json"));
-
-            // JSON alone is sufficient. Ignore unrelated files and preserve the original names.
-            string both = PathIn("both");
-            string rebuilt = PathIn("rebuilt");
-            File.WriteAllText(Path.Combine(both, "settings.json"), "{}");
-            Run(both, rebuilt);
-            Check(Directory.GetFiles(rebuilt).Length == 5, "Automatic import");
-            Equal(files, Load(Path.Combine(rebuilt, "map.bin")));
-            Check(File.ReadAllBytes(Path.Combine(rebuilt, "map.map")).SequenceEqual(
-                File.ReadAllBytes(PathIn("map.map"))), "MAP import");
-            Run("--validate", rebuilt);
-            Run("-in", root, "--from-json", "--map", "-out", PathIn("map copy"));
-            Run(root, PathIn("bin copy"), "--bin", "--from-json");
-            Check(Directory.GetFiles(PathIn("map copy")).Length == 1, "MAP import filter");
-            Check(Directory.GetFiles(PathIn("bin copy")).Length == 4, "BIN import filter");
-            Equal(files, Load(Path.Combine(PathIn("bin copy"), "map.bin")));
-            Run(PathIn("only map"));
-            Check(File.Exists(Path.Combine(PathIn("only map"), "map.map")), "In-place import");
-            Run(root, PathIn("mixed"));
-            Check(Directory.GetFiles(PathIn("mixed")).Length == 2, "Mixed folders default to export");
-            Reject<IOException>(() => Run(root, "--from-json"));
-
-            File.Delete(PathIn("map.imp"));
-            Reject<FileNotFoundException>(() => Run(root, PathIn("missing"), "--bin"));
+            Reject<FileNotFoundException>(() => Run("export", folder, custom));
             Write("map.imp", [0]);
-            Reject<InvalidDataException>(() => Run(root, PathIn("invalid")));
-            Check(Directory.GetFiles(PathIn("invalid")).Length == 0, "Partial output after failure");
-            Run(root, PathIn("only map"), "--map", "--force");
-            Run(root, "--from-json", "--force");
+            Reject<InvalidDataException>(() => Run("export", folder, custom));
+            Check(Directory.GetFiles("exports").Length == 0, "Partial output after failed export");
+            Write("map.imp", files.Imp);
+            Run("export", folder, "resources.json");
+            Run("import", "bin only", "resources.json");
+            Equal(files, Load("bin only/map.bin"));
+
+            Write("mission.map", map);
+            Write("second.MAP", map);
+            Write("_map.bin", [0]);
+            File.WriteAllText(PathIn("settings.json"), "{}");
+            Run("export", folder, custom);
+            Check(Directory.GetFiles("exports").Length == 1 && File.Exists(custom),
+                "Expected one custom JSON file");
+            Run("import", rebuilt, custom);
+            Check(Directory.GetFiles(rebuilt).Length == 6, "Unexpected files after import");
+            Check(File.ReadAllBytes("rebuilt/mission.map").SequenceEqual(map) &&
+                  File.ReadAllBytes("rebuilt/second.MAP").SequenceEqual(map), "Original MAP names and bytes");
+            Equal(files, Load("rebuilt/map.bin"));
+
+            // Only the explicitly named JSON should be used, even inside a mixed folder.
+            Run("export", folder, PathIn("original.json"));
+            Reject<ArgumentException>(() => Run(folder));
+            Reject<ArgumentException>(() => Run("import", folder));
+            Reject<JsonException>(() => Run("import", folder, PathIn("settings.json")));
+
+            // A bad BIN entry must not replace the maps already staged for import.
+            var mission = JsonNode.Parse(File.ReadAllText(custom))!;
+            var bins = mission["bins"]!.AsObject();
+            var bin = bins["map.bin"]!;
+            bins.Remove("map.bin");
+            Write("mission.map", [42]);
+            foreach (string invalid in new[] { "../escape.bin", @"..\escape.bin", "settings.json" })
+            {
+                bins[invalid] = bin;
+                File.WriteAllText("invalid.json", mission.ToJsonString());
+                Reject<InvalidDataException>(() => Run("import", folder, "invalid.json"));
+                bins.Remove(invalid);
+            }
+            Check(File.ReadAllBytes(PathIn("mission.map")) is [42],
+                "Failed import replaced an existing map");
+
+            bins["map.bin"] = bin;
+            bins["MAP.BIN"] = bin.DeepClone();
+            File.WriteAllText("invalid.json", mission.ToJsonString());
+            Reject<InvalidDataException>(() => Run("import", folder, "invalid.json"));
+            bins.Remove("MAP.BIN");
+
+            bin["assets"]![0]!["fields"]!["displayName"] = "New name";
+            File.WriteAllText(custom, mission.ToJsonString());
+            Run("import", folder, custom);
+            Check(File.ReadAllBytes(PathIn("mission.map")).SequenceEqual(map), "In-place MAP import");
+            Check(BinCodec.Export(Load(PathIn("map.bin"))).Assets[0].Fields!["displayName"] == "New name",
+                "Edited BIN field");
+            Check(File.ReadAllText(PathIn("settings.json")) == "{}" && File.ReadAllBytes(PathIn("_map.bin")) is [0],
+                "Import changed unrelated files");
+            Run("import", folder, PathIn("original.json"));
             Equal(files, Load(PathIn("map.bin")));
         }
         finally
         {
+            Environment.CurrentDirectory = previous;
             dir.Delete(recursive: true);
         }
     }
